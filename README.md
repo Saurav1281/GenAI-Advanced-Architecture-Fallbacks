@@ -38,3 +38,15 @@ flowchart LR
         MCP -->|"Authenticated Read"| JIRA[9. External Issue Tracker API]
         JIRA -->|"Ticket JSON"| MCP
     end
+```
+
+## Architecture Additions Breakdown
+* **3+ Identified Failure Points with Explicit Fallbacks:**
+  1. **Vector Database Timeout / Empty Retrieval:** Falls back to lexical BM25 keyword search; if still empty, refuses to guess and escalates to the on-call human support channel.
+  2. **MCP Server / External Issue Tracker 5xx Error:** Trips a circuit breaker after 2 failed retries and serves the last cached ticket snapshot with a direct link to the tracker.
+  3. **Primary LLM API Rate Limit (429) or Outage:** Automatically fails over to a secondary backup model endpoint; if both fail, returns the raw top-3 retrieved runbook excerpts directly to the user.
+* **Scaling Consideration:** The **External LLM API** (followed by Vector DB embedding/query concurrency) bottlenecks first under peak incident traffic due to token-per-minute (TPM) rate limits and multi-second inference latency. Introducing a **Redis Semantic Cache** in front of the Orchestrator absorbs repeated incident queries, cutting redundant LLM calls and latency spikes.
+* **Eval Integration (Alert & Rollback):** The **Eval Collector** asynchronously scores sampled production traces for groundedness/faithfulness and tracks P95 latency. If rolling faithfulness drops below **0.85** or tool-call error rate exceeds **5%** over a 10-minute window, it fires a PagerDuty alert and flips a feature flag to **auto-rollback** the multi-step agent to a constrained single-shot retrieval baseline.
+
+## Most Critical Failure Point & Mitigation
+The most critical failure point is **Primary LLM API degradation or hallucination under silent retrieval failure**, because an ungrounded or unavailable answer during a live production incident can mislead engineers into taking destructive recovery actions. To mitigate this, the system enforces a strict **graceful-degradation chain**: if the primary LLM times out or fails faithfulness checks, traffic automatically fails over to a secondary model or degrades into deterministic search-only mode (returning verified runbook links without generation), while the live Eval monitor triggers an immediate kill-switch rollback to the safe baseline whenever faithfulness falls below 0.85.
